@@ -26,8 +26,70 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <unistd.h>
 
 namespace ninfer::distributed {
+
+obs::RankInventory describe_rank(obs::RankInventory out, const model::RankIdentity& rank,
+                                 const model::ModelRuntimeDescriptor& desc,
+                                 std::string_view comm_backend, double model_load_ms,
+                                 const model::ModelWarmupReport& warmup) {
+    char hostname[256]{};
+    if (::gethostname(hostname, sizeof(hostname)) == 0) out.hostname = hostname;
+    out.rank       = rank.rank;
+    out.local_rank = rank.local_rank;
+    out.node_id    = rank.locality.node_id;
+    if (!desc.device_name.empty()) out.device_name = desc.device_name;
+    if (!desc.compute_capability.empty()) out.compute_capability = desc.compute_capability;
+    out.unified_memory = desc.shared_physical_memory;
+    out.comm_backend   = comm_backend;
+    out.coords        = {rank.dp.rank,    rank.pp.rank, rank.pcp.rank, rank.tp.rank,  rank.dcp.rank,
+                         rank.kv_cp.rank, rank.sp.rank, rank.ep.rank,  rank.etp.rank, rank.vocab_tp.rank};
+    out.model_load_ms = model_load_ms;
+    out.warmup_total_ms        = warmup.total_ms;
+    out.warmup_graphs_captured = warmup.graphs_captured;
+    auto& mem                  = out.memory;
+    const auto& mrep           = desc.memory_report;
+    if (mrep.physical_device_total) mem.device_total_bytes = mrep.physical_device_total;
+    mem.device_ceiling_bytes      = mrep.device_ceiling_bytes;
+    mem.device_weights_bytes      = mrep.zone1_weights_device;
+    mem.device_expert_cache_bytes = mrep.zone1_expert_cache_device;
+    mem.device_workspace_bytes    = mrep.zone2_workspace_device;
+    mem.device_aux_bytes          = mrep.zone2_aux_and_meta_device + mrep.zone2_backend_staging_dev;
+    mem.device_vision_pool_bytes  = mrep.zone2_vision_output_device;
+    mem.device_comm_retained_bytes = mrep.comm_and_retained_device;
+    mem.device_arena_bytes         = mrep.zone3_device_bytes;
+    mem.device_warmup_growth_bytes = mrep.warmup_driver_growth_dev;
+    mem.device_free_post_boot_bytes =
+        mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
+    mem.host_total_bytes  = mrep.physical_host_total;
+    mem.host_arena_bytes  = mrep.zone3_host_bytes;
+    mem.host_pinned_bytes = mrep.tracked_host_total();
+    mem.host_free_post_boot_bytes =
+        mrep.post_warmup_reconciled ? mrep.final_host_available : mrep.initial_host_available;
+    return out;
+}
+
+std::vector<obs::RankInventory> exchange_rank_inventory(BootstrapClient& client,
+                                                        std::uint32_t world_size,
+                                                        const obs::RankInventory& local,
+                                                        int timeout_ms) {
+    const auto blobs =
+        client.exchange_group_endpoints(kObsRankInventoryGroupId, world_size, local.rank,
+                                        obs::encode_rank_inventory(local), timeout_ms);
+    if (local.rank != 0) return {};
+    if (blobs.size() != world_size) throw std::runtime_error("incomplete startup rank inventory");
+    std::vector<obs::RankInventory> ranks;
+    ranks.reserve(world_size);
+    for (const auto& blob : blobs) {
+        auto peer = obs::decode_rank_inventory(blob);
+        if (peer.rank != ranks.size())
+            throw std::runtime_error("unexpected rank in startup inventory");
+        ranks.push_back(std::move(peer));
+    }
+    return ranks;
+}
+
 namespace {
 
 void append_u8(std::vector<std::byte>& buf, std::uint8_t v) {
@@ -675,6 +737,7 @@ struct DistributedExecutionDriver::Impl {
         std::uint64_t control_wire_ns     = 0;
         std::uint64_t max_stage_launch_ns = 0;
         std::uint64_t max_gpu_active_ns   = 0;
+        std::uint64_t min_gpu_active_ns   = 0;
         bool timing_present               = false;
     };
     std::unordered_map<StepReplicaKey, PendingRetire, StepReplicaKeyHash> pending_retires;
@@ -1283,6 +1346,13 @@ struct DistributedExecutionDriver::Impl {
             }
             local_backend = &owned_local_instance->execution_backend();
             const auto& r0_desc = owned_local_instance->descriptor();
+            cfg.rank0_hardware.device_id = opt0.device_id;
+            const auto inventory =
+                describe_rank(std::move(cfg.rank0_hardware), topo.rank(0), r0_desc,
+                              opt0.comm_backend, startup.model_load_ms, startup.warmup);
+            startup.ranks = exchange_rank_inventory(local_bootstrap, world_size, inventory,
+                                                    cfg.connect_timeout_ms);
+
             if (r0_desc.model_spec.vocab_size > 0U) {
                 full_mask_words = (r0_desc.model_spec.vocab_size + 31U) / 32U;
             }
@@ -1651,7 +1721,10 @@ struct DistributedExecutionDriver::Impl {
             if (o.timing.present) {
                 pr.timing_present      = true;
                 pr.max_stage_launch_ns = std::max(pr.max_stage_launch_ns, o.timing.stage_launch_ns);
-                pr.max_gpu_active_ns   = std::max(pr.max_gpu_active_ns, o.timing.gpu_active_ns);
+                const auto gpu_ns      = o.timing.gpu_active_ns;
+                pr.max_gpu_active_ns   = std::max(pr.max_gpu_active_ns, gpu_ns);
+                if (gpu_ns && (!pr.min_gpu_active_ns || gpu_ns < pr.min_gpu_active_ns))
+                    pr.min_gpu_active_ns = gpu_ns;
             }
             if (pr.remaining > 0U) { --pr.remaining; }
             if (pr.remaining == 0U) {
@@ -1667,7 +1740,8 @@ struct DistributedExecutionDriver::Impl {
                     ret.timing.present         = true;
                     ret.timing.control_wire_ns = pr.control_wire_ns;
                     ret.timing.stage_launch_ns = pr.max_stage_launch_ns;
-                    ret.timing.gpu_active_ns   = pr.max_gpu_active_ns;
+                    ret.timing.gpu_active_ns     = pr.max_gpu_active_ns;
+                    ret.timing.min_gpu_active_ns = pr.min_gpu_active_ns;
                 }
                 pending_retires.erase(it);
                 emit.push_back(std::move(ret));
@@ -1826,8 +1900,10 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
                 ? impl_->replica_member_counts[rc.replica_id]
                 : 1U;
         impl_->pending_retires[StepReplicaKey{envelope.step_id, rc.replica_id}] =
-            Impl::PendingRetire{cnt, envelope.flight_slot, 0U, 0U, control_wire_ns, 0U, 0U,
-                                timing_enabled};
+            Impl::PendingRetire{.remaining       = cnt,
+                                .flight_slot     = envelope.flight_slot,
+                                .control_wire_ns = control_wire_ns,
+                                .timing_present  = timing_enabled};
     }
     impl_->local_backend->submit_envelope(envelope);
 }
